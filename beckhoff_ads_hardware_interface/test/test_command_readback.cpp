@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstring>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #include "beckhoff_ads_hardware_interface/beckhoff_ads_hardware_interface.hpp"
@@ -62,7 +63,11 @@ public:
   std::atomic<bool> fail_reads{false};
   std::atomic<bool> drop_read_reply{false};
   std::atomic<unsigned> dropped_read_replies{0};
-  std::atomic<bool> drop_write_reply{false};
+  enum class WriteReply { normal, late, rejected_item, truncated, rejected_request };
+  std::atomic<WriteReply> next_write_reply{WriteReply::normal};
+  std::atomic<unsigned> drop_write_replies{0};
+  std::atomic<bool> drop_before_apply{false};
+  std::atomic<unsigned> reads_at_last_write{0};
   std::atomic<unsigned> read_requests{0};
   std::atomic<unsigned> positive_array_writes{0};
   std::array<std::atomic<double>, 3> calibration_xyz{{-0.125, 0.25, 1.5}};
@@ -171,6 +176,14 @@ private:
               }
             }
           } else if (group == 0xF081) {
+            const auto reply = next_write_reply.exchange(WriteReply::normal);
+            const bool drop_reply = drop_write_replies.load() > 0;
+            if (drop_reply) --drop_write_replies;
+            reads_at_last_write.store(read_requests.load());
+            if (drop_reply && drop_before_apply.load()) {
+              ++writes;
+              continue;
+            }
             const uint32_t count = number(request, 36);
             size_t data = 48 + count * 12;
             unsigned metadata = 0;
@@ -207,9 +220,17 @@ private:
             }
             ++writes;
             while (hold_writes.load() && !stopping_.load()) std::this_thread::sleep_for(1ms);
-            if (drop_write_reply.exchange(false)) continue;
-            append(response, count * 4);
-            for (uint32_t i = 0; i < count; ++i) append(response, 0);
+            if (drop_reply) continue;
+            if (reply == WriteReply::late) std::this_thread::sleep_for(130ms);
+            if (reply == WriteReply::rejected_request) {
+              const uint32_t result = 0x702;
+              std::memcpy(response.data() + 32, &result, sizeof(result));
+            }
+            const auto items = reply == WriteReply::truncated ? count - 1 : count;
+            append(response, items * 4);
+            for (uint32_t i = 0; i < items; ++i) {
+              append(response, i == 0 && reply == WriteReply::rejected_item ? 0x710 : 0);
+            }
           } else {
             break;
           }
@@ -624,7 +645,7 @@ TEST(CommandReadback, StockReplayPreservesRawCommands)
   ASSERT_EQ(forced_driver.on_configure(state), hardware_interface::CallbackReturn::SUCCESS);
   ASSERT_EQ(forced_driver.on_activate(state), hardware_interface::CallbackReturn::SUCCESS);
   const auto before_uncertain_write = plc.writes.load();
-  plc.drop_write_reply.store(true);
+  plc.drop_write_replies.store(1);
   forced_driver.set_command("io/scalar", 1.0);
   ASSERT_EQ(forced_driver.write(params.clock->now(), period), hardware_interface::return_type::OK);
   ASSERT_TRUE(await([&] { return forced_driver.write(params.clock->now(), period) == hardware_interface::return_type::ERROR; }));
@@ -648,7 +669,7 @@ TEST(CommandReadback, StockReplayPreservesRawCommands)
   ASSERT_EQ(resume_driver.on_configure(state), hardware_interface::CallbackReturn::SUCCESS);
   ASSERT_EQ(resume_driver.on_activate(state), hardware_interface::CallbackReturn::SUCCESS);
   const auto before_resume = plc.writes.load();
-  plc.drop_write_reply.store(true);
+  plc.drop_write_replies.store(1);
   resume_driver.set_command("io/scalar", 2.0);
   ASSERT_EQ(resume_driver.write(params.clock->now(), period), hardware_interface::return_type::OK);
   ASSERT_TRUE(await([&] { return resume_driver.read(params.clock->now(), period) == hardware_interface::return_type::ERROR; }));
@@ -780,7 +801,7 @@ TEST(CommandReadback, StockReplayPreservesRawCommands)
   ASSERT_EQ(strict_write_driver.on_configure(state), hardware_interface::CallbackReturn::SUCCESS);
   ASSERT_EQ(strict_write_driver.on_activate(state), hardware_interface::CallbackReturn::SUCCESS);
   const auto before_strict_write = plc.writes.load();
-  plc.drop_write_reply.store(true);
+  plc.drop_write_replies.store(1);
   strict_write_driver.set_command("io/scalar", 4.0);
   ASSERT_EQ(strict_write_driver.write(params.clock->now(), period), hardware_interface::return_type::OK);
   ASSERT_TRUE(await([&] {
@@ -790,5 +811,82 @@ TEST(CommandReadback, StockReplayPreservesRawCommands)
   EXPECT_EQ(strict_write_driver.write(params.clock->now(), period), hardware_interface::return_type::ERROR);
   EXPECT_EQ(plc.writes.load(), before_strict_write + 1);
   EXPECT_EQ(strict_write_driver.on_shutdown(state), hardware_interface::CallbackReturn::SUCCESS);
+
+  // The L3H profile stays active after one lost reply to held commands.
+  settings["read_poll_period_ms"] = "10";
+  settings["write_timeout_grace_ms"] = "100";
+  beckhoff_ads_hardware_interface::BeckhoffADSHardwareInterface write_grace_driver;
+  ASSERT_EQ(write_grace_driver.init(params), hardware_interface::CallbackReturn::SUCCESS);
+  write_grace_driver.on_export_state_interfaces();
+  write_grace_driver.on_export_command_interfaces();
+  ASSERT_EQ(write_grace_driver.on_configure(state), hardware_interface::CallbackReturn::SUCCESS);
+  ASSERT_EQ(write_grace_driver.on_activate(state), hardware_interface::CallbackReturn::SUCCESS);
+  const auto send_level = [&](double value) {
+    write_grace_driver.set_command("io/scalar", value);
+    return write_grace_driver.write(params.clock->now(), period);
+  };
+  for (const auto &[applied, latest, late_reply] :
+       {std::tuple{true, 1.0, false}, std::tuple{false, 1.0, false},
+        std::tuple{false, 0.0, false}, std::tuple{true, 1.0, true}}) {
+    ASSERT_EQ(send_level(0.0), hardware_interface::return_type::OK);
+    ASSERT_TRUE(await([&] {
+      return write_grace_driver.read(params.clock->now(), period) == hardware_interface::return_type::OK &&
+             write_grace_driver.get_state<double>("io/other") == 0.0;
+    }));
+    const auto writes_before = plc.writes.load();
+    const auto edges_before = plc.rising_edges.load();
+    plc.drop_before_apply.store(!applied);
+    if (late_reply) {
+      plc.next_write_reply.store(LoopbackPlc::WriteReply::late);
+    } else {
+      plc.drop_write_replies.store(1);
+    }
+    ASSERT_EQ(send_level(1.0), hardware_interface::return_type::OK);
+    ASSERT_TRUE(await([&] { return plc.writes.load() == writes_before + 1; }));
+    const auto reads_before_retry = plc.reads_at_last_write.load();
+
+    const bool cancelling = latest == 0.0;
+    if (cancelling) {
+      plc.hold_reads.store(true);
+      write_grace_driver.set_command("io/scalar", latest);
+    }
+    ASSERT_EQ(write_grace_driver.write(params.clock->now(), period), hardware_interface::return_type::OK);
+    if (cancelling) {
+      const bool recovery_read_started = await([&] { return plc.read_requests.load() > reads_before_retry; });
+      EXPECT_EQ(plc.writes.load(), writes_before + 1);
+      plc.hold_reads.store(false);
+      ASSERT_TRUE(recovery_read_started);
+    }
+    ASSERT_TRUE(await([&] {
+      return plc.writes.load() == writes_before + 2 &&
+             write_grace_driver.read(params.clock->now(), period) == hardware_interface::return_type::OK &&
+             write_grace_driver.get_state<double>("io/other") == latest;
+    }));
+    EXPECT_GT(plc.reads_at_last_write.load(), reads_before_retry);
+    EXPECT_EQ(plc.rising_edges.load(), edges_before + static_cast<unsigned>(applied || latest != 0.0));
+  }
+
+  const auto writes_before_outage = plc.writes.load();
+  plc.drop_before_apply.store(true);
+  plc.drop_write_replies.store(3);
+  ASSERT_TRUE(await([&] { return send_level(0.0) == hardware_interface::return_type::ERROR; }));
+  EXPECT_EQ(plc.writes.load(), writes_before_outage + 2);
+  EXPECT_EQ(send_level(1.0), hardware_interface::return_type::ERROR);
+  plc.drop_write_replies.store(0);
+  for (const auto reply : {LoopbackPlc::WriteReply::rejected_item, LoopbackPlc::WriteReply::truncated,
+                           LoopbackPlc::WriteReply::rejected_request}) {
+    ASSERT_EQ(write_grace_driver.on_deactivate(state), hardware_interface::CallbackReturn::SUCCESS);
+    ASSERT_EQ(write_grace_driver.on_configure(state), hardware_interface::CallbackReturn::SUCCESS);
+    ASSERT_EQ(write_grace_driver.on_activate(state), hardware_interface::CallbackReturn::SUCCESS);
+    const auto writes_before = plc.writes.load();
+    plc.next_write_reply.store(reply);
+    ASSERT_EQ(send_level(1.0), hardware_interface::return_type::OK);
+    ASSERT_TRUE(await([&] {
+      return write_grace_driver.read(params.clock->now(), period) == hardware_interface::return_type::ERROR;
+    }));
+    EXPECT_EQ(send_level(0.0), hardware_interface::return_type::ERROR);
+    EXPECT_EQ(plc.writes.load(), writes_before + 1);
+  }
+  EXPECT_EQ(write_grace_driver.on_shutdown(state), hardware_interface::CallbackReturn::SUCCESS);
   rclcpp::shutdown();
 }

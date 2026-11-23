@@ -237,7 +237,7 @@ namespace beckhoff_ads_hardware_interface
      * Stamps the outage start on the first failure and resets recovery tracking.
      * I/O owner only.
      */
-    void record_write_failure();
+    void record_write_failure(std::chrono::milliseconds grace);
 
     // Synthetic heartbeat name, never exported to ros2_control.
     static constexpr const char *HEARTBEAT_INTERFACE_NAME = "__ads_link_heartbeat";
@@ -280,9 +280,10 @@ namespace beckhoff_ads_hardware_interface
     // A link must stay good this long before an outage is declared over.
     static constexpr std::chrono::seconds RECOVERY_STABLE_PERIOD{1};
 
-    // Shared outage policy, with an optional read-only override.
+    // Shared outage policy, with read and unanswered-write overrides.
     std::chrono::milliseconds comms_outage_grace_{100};
     std::chrono::milliseconds read_outage_grace_{100};
+    std::chrono::milliseconds write_timeout_grace_{100};
 
     // outage_behaviour=resume lets a hard fault clear itself on link recovery.
     bool outage_latches_{true};

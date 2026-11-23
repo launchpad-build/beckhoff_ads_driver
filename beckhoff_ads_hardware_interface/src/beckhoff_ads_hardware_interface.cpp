@@ -231,25 +231,25 @@ namespace beckhoff_ads_hardware_interface
                         ex.what(), static_cast<long>(comms_outage_grace_.count()));
         }
 
-        read_outage_grace_ = comms_outage_grace_;
-        try
-        {
-            const auto grace_it = info_.hardware_parameters.find("read_outage_grace_ms");
-            if (grace_it != info_.hardware_parameters.end())
+        const auto outage_grace_override = [this](const char *name) {
+            const auto entry = info_.hardware_parameters.find(name);
+            if (entry == info_.hardware_parameters.end()) { return comms_outage_grace_; }
+            try
             {
-                const double ms = std::stod(grace_it->second);
+                const double ms = std::stod(entry->second);
                 if (std::isfinite(ms) && ms >= 0.0 &&
                     ms < static_cast<double>(std::chrono::milliseconds::max().count()))
                 {
-                    read_outage_grace_ = std::chrono::milliseconds(static_cast<long long>(ms));
+                    return std::chrono::milliseconds(static_cast<long long>(ms));
                 }
             }
-        }
-        catch (const std::exception &ex)
-        {
-            RCLCPP_WARN(getLogger(), "Invalid read_outage_grace_ms: %s. Using %ld ms.",
-                        ex.what(), static_cast<long>(read_outage_grace_.count()));
-        }
+            catch (const std::exception &) {}
+            RCLCPP_WARN(getLogger(), "Invalid %s. Using %ld ms.", name,
+                        static_cast<long>(comms_outage_grace_.count()));
+            return comms_outage_grace_;
+        };
+        read_outage_grace_ = outage_grace_override("read_outage_grace_ms");
+        write_timeout_grace_ = outage_grace_override("write_timeout_grace_ms");
 
         outage_latches_ = true;
         {
@@ -1253,7 +1253,7 @@ namespace beckhoff_ads_hardware_interface
         }
     }
 
-    void BeckhoffADSHardwareInterface::record_write_failure()
+    void BeckhoffADSHardwareInterface::record_write_failure(std::chrono::milliseconds grace)
     {
         const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
         write_failures_total_.fetch_add(1, std::memory_order_relaxed);
@@ -1262,7 +1262,7 @@ namespace beckhoff_ads_hardware_interface
             write_outage_start_ = now;
         }
         ++write_consecutive_failures_;
-        if (now - write_outage_start_ >= comms_outage_grace_)
+        if (now - write_outage_start_ >= grace)
         {
             write_hard_fault_.store(true, std::memory_order_release);
         }
@@ -1677,7 +1677,8 @@ namespace beckhoff_ads_hardware_interface
         }
         if (failed)
         {
-            record_write_failure();
+            const bool reply_missing = error == ADSERR_CLIENT_SYNCTIMEOUT && bytes_read == 0;
+            record_write_failure(reply_missing ? write_timeout_grace_ : comms_outage_grace_);
             if (no_retry)
             {
                 // An absent reply cannot prove that a one-shot command was never executed.
