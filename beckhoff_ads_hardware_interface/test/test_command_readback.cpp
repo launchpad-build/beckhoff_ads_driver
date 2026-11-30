@@ -63,6 +63,8 @@ public:
   std::atomic<bool> fail_reads{false};
   std::atomic<bool> drop_read_reply{false};
   std::atomic<unsigned> dropped_read_replies{0};
+  std::atomic<bool> drop_release_replies{false};
+  std::atomic<unsigned> release_requests{0};
   enum class WriteReply { normal, late, rejected_item, truncated, rejected_request };
   std::atomic<WriteReply> next_write_reply{WriteReply::normal};
   std::atomic<unsigned> drop_write_replies{0};
@@ -234,7 +236,10 @@ private:
           } else {
             break;
           }
-        } else if (command != 3) {  // Handle release uses ADS Write.
+        } else if (command == 3) {  // Handle release uses ADS Write.
+          ++release_requests;
+          if (drop_release_replies.load()) continue;
+        } else {
           break;
         }
         const uint32_t dataSize = response.size() - 32;
@@ -730,7 +735,11 @@ TEST(CommandReadback, StockReplayPreservesRawCommands)
   EXPECT_EQ(plc.dropped_read_replies.load(), before_outage + 2);
   std::this_thread::sleep_for(150ms);
   EXPECT_EQ(plc.writes.load(), before_fault_write);
-  EXPECT_EQ(grace_driver.on_shutdown(state), hardware_interface::CallbackReturn::SUCCESS);
+  const auto releases_before_fault = plc.release_requests.load();
+  plc.drop_release_replies.store(true);
+  EXPECT_EQ(grace_driver.on_error(state), hardware_interface::CallbackReturn::SUCCESS);
+  EXPECT_EQ(plc.release_requests.load(), releases_before_fault + 1);
+  plc.drop_release_replies.store(false);
 
   // A failed prerequisite read retains unsent data, with a newer Stop taking priority.
   settings["read_poll_period_ms"] = "10000";

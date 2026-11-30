@@ -32,8 +32,7 @@ namespace beckhoff_ads_hardware_interface
 {
     namespace
     {
-        // Decodes one PLC element at src into a double.
-        // so the two never diverge. Returns NaN for unsupported types.
+        // Decodes one PLC element into a double, or NaN for unsupported types.
         double decode_plc_element(PLCType plc_type, const uint8_t *src)
         {
             switch (plc_type)
@@ -170,6 +169,7 @@ namespace beckhoff_ads_hardware_interface
     {
         // Backstop if no lifecycle shutdown ran: a joinable std::thread would call std::terminate.
         stop_io();
+        release_ads_handles();
     }
 
     hardware_interface::CallbackReturn BeckhoffADSHardwareInterface::on_init(
@@ -190,8 +190,7 @@ namespace beckhoff_ads_hardware_interface
     {
         stop_io();
 
-        // Release any symbol handles from a previous configure cycle before configure_ads_device()
-        // replaces the devices below; the handle deleters call through the issuing device.
+        // Release handles on the device that issued them before replacing it.
         release_ads_handles();
 
         // Optional pacing between SUM reads, to cap PLC load. Absent or invalid = unpaced.
@@ -1878,8 +1877,6 @@ namespace beckhoff_ads_hardware_interface
         // Stop the I/O owner before touching its device.
         // Safe to call even if on_deactivate already joined it.
         stop_io();
-        // Release symbol handles before the device: their deleters call DeleteSymbolHandle
-        // through the device that issued them. Skipping this is what segfaulted on Ctrl-C.
         release_ads_handles();
         ads_device_.reset();
         RCLCPP_INFO(getLogger(), "ADS resources released.");
@@ -1887,16 +1884,29 @@ namespace beckhoff_ads_hardware_interface
 
     void BeckhoffADSHardwareInterface::release_ads_handles()
     {
-        // reset() destroys the held AdsHandle, whose deleter releases the PLC symbol handle via
-        // the device that issued it. Callers guarantee the device is still valid here.
-        for (auto &layout : ads_item_layouts_read_)
+        // Release on the PLC while it responds. After a failed release, discard the
+        // remaining local owners without repeating the same network timeout per handle.
+        bool remote_available = static_cast<bool>(ads_device_);
+        const auto release = [&](auto &layouts)
         {
-            layout.ads_handle_owner.reset();
-        }
-        for (auto &layout : ads_item_layouts_write_)
-        {
-            layout.ads_handle_owner.reset();
-        }
+            for (auto &layout : layouts)
+            {
+                auto &owner = layout.ads_handle_owner;
+                if (!owner) { continue; }
+                const std::unique_ptr<uint32_t> handle(owner->release());
+                owner.reset();
+                if (!handle || !remote_available) { continue; }
+                const long error = ads_device_->WriteReqEx(
+                    ADSIGRP_SYM_RELEASEHND, 0, sizeof(*handle), handle.get());
+                if (error != 0)
+                {
+                    remote_available = false;
+                    RCLCPP_WARN(getLogger(), "ADS symbol release failed (%ld); ending remote cleanup.", error);
+                }
+            }
+        };
+        release(ads_item_layouts_read_);
+        release(ads_item_layouts_write_);
     }
 
     bool BeckhoffADSHardwareInterface::configure_ads_device()

@@ -85,7 +85,7 @@ namespace utilities
   };
 
   /**
-   * @brief Scheduling configuration applied to both I/O threads
+   * @brief Scheduling configuration applied to the ADS I/O thread
    */
   struct ThreadSchedulingConfig
   {
